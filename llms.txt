@@ -1,0 +1,22 @@
+# IdeaForge
+
+> Local-first, zero-dependency Node.js engine (v2.0.0) that turns text ideas, public URLs, or workspace images into self-contained, offline-safe HTML knowledge pages personalized to a local profile.
+
+## Core Entrypoints
+- [README.md](README.md): Quickstart, CLI usage, security model, and verification commands.
+- [SPEC.md](SPEC.md): Architecture and pipeline design (`v2.0.0`).
+- [SECURITY.md](SECURITY.md): Threat model, SSRF/CSP/moderation guardrails, and vulnerability reporting (`tony@zturnsgo.com`).
+- [engine/forge.mjs](engine/forge.mjs): CLI entrypoint (`forge`), atomic `pages.json` indexer, HTML importer, and loopback HTTP server (`GET /api/health`, `POST /generate`, `POST /generate/:id/cancel`).
+- [engine/ingest.mjs](engine/ingest.mjs): SSRF/DNS-safe URL fetcher (per-hop redirect validation, curl hardening), Firecrawl v2 adapter (`FIRECRAWL_API_KEY`), and validated image intake.
+- [engine/generate.mjs](engine/generate.mjs): Prompt assembly (`<UNTRUSTED_SOURCE_DATA>` boundary, desensitized paths), deterministic HTML offline security gate (`validateHtml`), and offline CSP `<meta>` injection.
+- [engine/engines.mjs](engine/engines.mjs): Isolated subprocess adapters for `codex`, `claude`, and loopback-locked `ollama`.
+- [engine/providers.mjs](engine/providers.mjs): Open-Core `GenerationProvider` interface and `ProviderRegistry`.
+- [engine/moderation.mjs](engine/moderation.mjs): Deterministic fail-closed input/output safety guard + pluggable server moderation hook.
+- [engine/run-process.mjs](engine/run-process.mjs): Allowlisted-env, output-capped (5 MiB), AbortSignal-aware subprocess runner.
+- [index.html](index.html), [theme-init.js](theme-init.js), [dashboard.css](dashboard.css), [dashboard.js](dashboard.js): Strict-CSP, zero-`innerHTML` dashboard UI with 10 UI states, IME protection, draft persistence, and sanitized HTML export.
+- [templates/golden.html](templates/golden.html): Responsive, offline-CSP golden output layout.
+
+## Key Constraints
+- Runtime dependencies: 0 (Node.js >= 20 standard library only).
+- Local-only HTTP server on `127.0.0.1` with Host-first `421` guard, same-origin `403` guard, and `X-Forge-Token` `401` guard.
+- Homepage & contact: https://zturnsgo.com | tony@zturnsgo.com

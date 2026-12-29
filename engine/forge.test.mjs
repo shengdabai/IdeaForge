@@ -78,15 +78,15 @@ test("dashboard generation requires its header token and static secrets are refu
 });
 
 test("dashboard reads its session token from the URL fragment and sends the auth header", async () => {
-  const dashboard = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  const dashboard = await readFile(new URL("../dashboard.js", import.meta.url), "utf8");
   const launcher = await readFile(new URL("../start-dashboard.command", import.meta.url), "utf8");
   assert.match(dashboard, /new URLSearchParams\(location\.hash\.slice\(1\)\)\.get\('forge-token'\)/);
-  assert.match(dashboard, /history\.replaceState\(null,''\s*,location\.pathname\+location\.search\)/);
-  assert.match(dashboard, /'X-Forge-Token':dashboardToken/);
+  assert.match(dashboard, /history\.replaceState\(null,\s*'',\s*location\.pathname\s*\+\s*location\.search\)/);
+  assert.match(dashboard, /'X-Forge-Token':\s*dashboardToken/);
   assert.match(launcher, /\^IdeaForge serving at /);
   assert.match(launcher, /open "\$DASHBOARD_URL"/);
   assert.doesNotMatch(launcher, /open "http:\/\/127\.0\.0\.1:\$PORT\//);
-  assert.match(dashboard, /data\.error\|\|'生成失败，请检查本地服务日志。'/);
+  assert.match(dashboard, /data\.error\s*\|\|\s*'生成失败，请检查本地服务日志。'/);
   assert.match(dashboard, /无法连接本地服务。请在终端运行/);
 });
 
@@ -355,6 +355,6 @@ test("an image path written with ~ is classified as an image and resolved under 
 });
 
 test("page titles decode numeric character references", () => {
-  assert.equal(__test__.extractTitle("<title>Tony&#8217;s &#x4E2D;&#x6587;</title>", "f"), "Tony’s 中文");
+  assert.equal(__test__.extractTitle("<title>Author&#8217;s &#x4E2D;&#x6587;</title>", "f"), "Author’s 中文");
   assert.equal(__test__.extractTitle("<title>&#99999999; stays</title>", "f"), "&#99999999; stays");
 });

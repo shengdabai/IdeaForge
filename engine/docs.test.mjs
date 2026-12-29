@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 
 const read = (name) => readFile(new URL(`../${name}`, import.meta.url), "utf8");
 
@@ -25,10 +25,25 @@ test("README describes the test script that package.json actually runs", async (
   assert.ok(row.includes(scripts.test), row);
 });
 
-test("the B2 handoff's README claim matches the README", async () => {
-  const handoff = await read("docs/HANDOFF-20261002-B2.md");
-  const line = handoff.split("\n").find((text) => text.includes("README first-run instructions"));
-  assert.ok(line);
-  assert.match(line, /cp profile\.md profile\.local\.md/);
-  assert.match(line, /restored/);
+test("version 2.0.0 and reproducibility artifacts are aligned across package, SPEC, and Dashboard", async () => {
+  const pkg = JSON.parse(await read("package.json"));
+  const lock = JSON.parse(await read("package-lock.json"));
+  const spec = await read("SPEC.md");
+  const index = await read("index.html");
+  const nvmrc = (await read(".nvmrc")).trim();
+  const llms = await read("llms.txt");
+  const security = await read("SECURITY.md");
+  const funding = await read(".github/FUNDING.yml");
+
+  assert.equal(pkg.version, "2.0.0");
+  assert.equal(lock.version, "2.0.0");
+  assert.deepEqual(Object.keys(lock.packages), [""]);
+  assert.equal(pkg.dependencies, undefined);
+  assert.equal(nvmrc, "22");
+  assert.match(spec, /v2\.0\.0/);
+  assert.match(index, /v2\.0\.0/);
+  assert.match(llms, /v2\.0\.0/);
+  assert.match(security, /tony@zturnsgo\.com/);
+  assert.match(funding, /https:\/\/zturnsgo\.com/);
+  await assert.rejects(access(new URL("../docs", import.meta.url)));
 });

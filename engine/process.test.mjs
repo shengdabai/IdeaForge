@@ -142,10 +142,23 @@ test("the Firecrawl key is passed through curl's stdin config instead of argv", 
   assert.throws(() => firecrawlCurlInvocation("https://example.com", 'bad"key\n'), /cannot be passed safely/u);
 });
 
-test("ollamaBaseUrl honours OLLAMA_HOST with or without a scheme", async () => {
-  await withEnv({ OLLAMA_HOST: undefined }, () => assert.equal(ollamaBaseUrl(), "http://127.0.0.1:11434"));
-  await withEnv({ OLLAMA_HOST: "127.0.0.1:11500" }, () => assert.equal(ollamaBaseUrl(), "http://127.0.0.1:11500"));
-  await withEnv({ OLLAMA_HOST: "http://gpu.local:11434/" }, () => assert.equal(ollamaBaseUrl(), "http://gpu.local:11434"));
+test("ollamaBaseUrl locks to loopback by default and requires explicit opt-in https:// for remote hosts", async () => {
+  await withEnv({ OLLAMA_HOST: undefined, IDEAFORGE_ALLOW_REMOTE_OLLAMA: undefined }, () =>
+    assert.equal(ollamaBaseUrl(), "http://127.0.0.1:11434"));
+  await withEnv({ OLLAMA_HOST: "127.0.0.1:11500", IDEAFORGE_ALLOW_REMOTE_OLLAMA: undefined }, () =>
+    assert.equal(ollamaBaseUrl(), "http://127.0.0.1:11500"));
+  await withEnv({ OLLAMA_HOST: "localhost:11434", IDEAFORGE_ALLOW_REMOTE_OLLAMA: undefined }, () =>
+    assert.equal(ollamaBaseUrl(), "http://localhost:11434"));
+  await withEnv({ OLLAMA_HOST: "http://[::1]:11434/", IDEAFORGE_ALLOW_REMOTE_OLLAMA: undefined }, () =>
+    assert.equal(ollamaBaseUrl(), "http://[::1]:11434"));
+  await withEnv({ OLLAMA_HOST: "http://gpu.local:11434/", IDEAFORGE_ALLOW_REMOTE_OLLAMA: undefined }, () =>
+    assert.throws(() => ollamaBaseUrl(), /blocked by default/i));
+  await withEnv({ OLLAMA_HOST: "https://gpu.local:11434/", IDEAFORGE_ALLOW_REMOTE_OLLAMA: undefined }, () =>
+    assert.throws(() => ollamaBaseUrl(), /blocked by default/i));
+  await withEnv({ OLLAMA_HOST: "http://gpu.local:11434/", IDEAFORGE_ALLOW_REMOTE_OLLAMA: "1" }, () =>
+    assert.throws(() => ollamaBaseUrl(), /must use https:\/\//i));
+  await withEnv({ OLLAMA_HOST: "https://gpu.local:11434/", IDEAFORGE_ALLOW_REMOTE_OLLAMA: "1" }, () =>
+    assert.equal(ollamaBaseUrl(), "https://gpu.local:11434"));
 });
 
 test("image description sends a multi-megabyte image to Ollama through stdin", async () => {
@@ -228,9 +241,9 @@ test("an empty vision description is treated as a failure instead of empty page 
 
 test("htmlToText decodes numeric entities and keeps <br> line breaks", () => {
   const { title, rawContent } = ingestInternals.htmlToText(
-    "<html><head><title>Tony&#8217;s &#x4E2D;&#x6587; &ldquo;q&rdquo;</title></head><body><p>line one<br>line two<br />line three</p><p>&#39;a&#39; &amp; &#x27;b&#x27; &#99999999;</p></body></html>",
+    "<html><head><title>Author&#8217;s &#x4E2D;&#x6587; &ldquo;q&rdquo;</title></head><body><p>line one<br>line two<br />line three</p><p>&#39;a&#39; &amp; &#x27;b&#x27; &#99999999;</p></body></html>",
   );
-  assert.equal(title, "Tony’s 中文 “q”");
+  assert.equal(title, "Author’s 中文 “q”");
   assert.match(rawContent, /line one\nline two\nline three/u);
   assert.match(rawContent, /'a' & 'b' &#99999999;/u);
 });

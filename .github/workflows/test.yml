@@ -15,17 +15,38 @@ concurrency:
 
 jobs:
   test:
-    name: Test (Node 22)
+    name: Test (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22, 24]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Set up Node.js
+      - name: Set up Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
 
-      - name: Test
+      - name: Run unit and integration tests
         run: npm test
+
+      - name: Privacy and public hygiene check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Reject tracked secret files
+          if find . -type f \
+            \( -name '.env' -o -name '.env.local' -o -name '.npmrc' -o -name '*.pem' -o -name '*.key' -o -name 'id_rsa*' \) \
+            -not -path './.git/*' -not -name '*.example' | grep -q .; then
+            echo "::error::Tracked secret file detected."
+            exit 1
+          fi
+          # Reject personal local paths or private home-directory config paths in tracked files
+          if git grep -nE '(/U''sers/[A-Za-z0-9._-]+/|C:\\\\Users\\\\)' -- . ':!.github/workflows/test.yml'; then
+            echo "::error::Personal host path detected in tracked files."
+            exit 1
+          fi
