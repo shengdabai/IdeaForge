@@ -129,9 +129,62 @@ function normalizeJsForScan(jsText) {
   return text;
 }
 
+const TAG_ATTR_FRAGMENT = String.raw`(?:"[^"]*"|'[^']*'|[^'">])*`;
+const HEAD_OPEN_RE = new RegExp(`<head\\b${TAG_ATTR_FRAGMENT}>`, "i");
+const HTML_OPEN_RE = new RegExp(`<html\\b${TAG_ATTR_FRAGMENT}>`, "i");
+const STYLE_BLOCK_RE = new RegExp(`<style\\b${TAG_ATTR_FRAGMENT}>([\\s\\S]*?)<\\/style>`, "gi");
+const SCRIPT_BLOCK_RE = new RegExp(`<script\\b${TAG_ATTR_FRAGMENT}>([\\s\\S]*?)<\\/script>`, "gi");
+
+function scanOpeningTags(html) {
+  const tags = [];
+  const len = html.length;
+  let i = 0;
+  while (i < len) {
+    const start = html.indexOf("<", i);
+    if (start === -1) break;
+    if (html.startsWith("<!--", start)) {
+      const commentEnd = html.indexOf("-->", start + 4);
+      i = commentEnd === -1 ? len : commentEnd + 3;
+      continue;
+    }
+    const nameMatch = html.slice(start + 1, start + 64).match(/^([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/);
+    if (!nameMatch) {
+      i = start + 1;
+      continue;
+    }
+    const tag = nameMatch[1].toLowerCase();
+    let j = start + 1 + nameMatch[1].length;
+    let quote = "";
+    let firstGt = -1;
+    let closed = false;
+    while (j < len) {
+      const ch = html[j];
+      if (ch === ">" && firstGt === -1) firstGt = j;
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ">") {
+        closed = true;
+        break;
+      }
+      j += 1;
+    }
+    // If an attribute quote is unclosed before EOF, fall back to the first '>'
+    // so malformed tags still have their attributes scanned.
+    const end = closed ? j : firstGt;
+    if (end === -1) break;
+    const raw = html.slice(start, end + 1);
+    const attrString = html.slice(start + 1 + nameMatch[1].length, end);
+    tags.push({ tag, attrString, index: start, length: raw.length, raw });
+    i = end + 1;
+  }
+  return tags;
+}
+
 function extractAttributes(attrString) {
   const attrs = [];
-  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"?|'([^']*)'?|([^\s"'=<>`]+)))?/g;
   for (const match of String(attrString || "").matchAll(re)) {
     const name = match[1].toLowerCase();
     const rawValue = match[2] ?? match[3] ?? match[4] ?? "";
@@ -140,10 +193,11 @@ function extractAttributes(attrString) {
   return attrs;
 }
 
-function enforceAndInjectOfflineCspMeta(html) {
+function enforceAndInjectOfflineCspMeta(html, openingTags) {
   const cspMatches = [];
-  for (const match of html.matchAll(/<meta\b([^>]*)>/gi)) {
-    const attrs = extractAttributes(match[1]);
+  const metaTags = openingTags.filter((t) => t.tag === "meta");
+  for (const meta of metaTags) {
+    const attrs = extractAttributes(meta.attrString);
     const httpEquivAttr = attrs.find((a) => a.name === "http-equiv");
     if (!httpEquivAttr) continue;
     const httpEquiv = decodeHtmlEntitiesBounded(httpEquivAttr.rawValue).trim().toLowerCase();
@@ -159,21 +213,18 @@ function enforceAndInjectOfflineCspMeta(html) {
       if (policy !== OFFLINE_CSP_POLICY) {
         throw new Error("Generated HTML rejected: non-standard or weakened Content-Security-Policy <meta> tag is not allowed.");
       }
-      cspMatches.push({ index: match.index, length: match[0].length, raw: match[0] });
+      cspMatches.push({ index: meta.index, length: meta.length, raw: meta.raw });
     }
   }
 
   // Verify whether exact OFFLINE_CSP_META is already the first <meta> inside <head>.
-  const headOpen = html.match(/<head\b[^>]*>/i);
+  const headOpen = html.match(HEAD_OPEN_RE);
   if (headOpen) {
+    const headStart = headOpen.index + headOpen[0].length;
     const headEnd = html.search(/<\/head>/i);
-    const headSlice = html.slice(headOpen.index + headOpen[0].length, headEnd === -1 ? html.length : headEnd);
-    const firstMetaInHead = headSlice.match(/<meta\b[^>]*>/i);
-    if (
-      cspMatches.length === 1
-      && firstMetaInHead
-      && headOpen.index + headOpen[0].length + firstMetaInHead.index === cspMatches[0].index
-    ) {
+    const limit = headEnd === -1 ? html.length : headEnd;
+    const firstMetaInHead = metaTags.find((t) => t.index >= headStart && t.index < limit);
+    if (cspMatches.length === 1 && firstMetaInHead && firstMetaInHead.index === cspMatches[0].index) {
       return html;
     }
   }
@@ -186,12 +237,12 @@ function enforceAndInjectOfflineCspMeta(html) {
     cleaned = `${cleaned.slice(0, index)}${cleaned.slice(index + length)}`;
   }
 
-  const cleanedHead = cleaned.match(/<head\b[^>]*>/i);
+  const cleanedHead = cleaned.match(HEAD_OPEN_RE);
   if (cleanedHead) {
     const pos = cleanedHead.index + cleanedHead[0].length;
     return `${cleaned.slice(0, pos)}${OFFLINE_CSP_META}${cleaned.slice(pos)}`;
   }
-  const htmlTagMatch = cleaned.match(/<html\b[^>]*>/i);
+  const htmlTagMatch = cleaned.match(HTML_OPEN_RE);
   if (htmlTagMatch) {
     const pos = htmlTagMatch.index + htmlTagMatch[0].length;
     return `${cleaned.slice(0, pos)}<head>${OFFLINE_CSP_META}</head>${cleaned.slice(pos)}`;
@@ -244,7 +295,7 @@ function checkCssForExternalResources(rawCss, contextLabel) {
   }
 }
 
-function assertNoExternalOrDangerousHtml(html) {
+function assertNoExternalOrDangerousHtml(html, openingTags) {
   // 1. Disallow embedded active container tags and <base> hijacking.
   if (/<(?:iframe|object|embed|applet)\b/i.test(html)) {
     throw new Error("Generated HTML rejected: embedded <iframe>, <object>, <embed>, or <applet> elements are not allowed.");
@@ -253,11 +304,11 @@ function assertNoExternalOrDangerousHtml(html) {
     throw new Error("Generated HTML rejected: <base> tag is not allowed in offline documents.");
   }
 
-  // 2. Scan all opening tags and attributes after bounded HTML entity decoding.
+  // 2. Scan all opening tags and attributes (quote-aware for '>' inside quoted values)
+  // after bounded HTML entity decoding.
   const inlineHandlers = [];
-  for (const tagMatch of html.matchAll(/<([a-zA-Z][a-zA-Z0-9:-]*)\b([^>]*)>/g)) {
-    const tag = tagMatch[1].toLowerCase();
-    const attrs = extractAttributes(tagMatch[2]);
+  for (const { tag, attrString } of openingTags) {
+    const attrs = extractAttributes(attrString);
     for (const { name, rawValue } of attrs) {
       const decoded = decodeHtmlEntitiesBounded(rawValue);
       const compact = decoded.replace(/[\u0000-\u0020]+/g, "");
@@ -295,12 +346,12 @@ function assertNoExternalOrDangerousHtml(html) {
   }
 
   // 3. Scan <style> blocks for @import and external url().
-  for (const styleMatch of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+  for (const styleMatch of html.matchAll(STYLE_BLOCK_RE)) {
     checkCssForExternalResources(styleMatch[1], "<style>");
   }
 
   // 4. Disallow inline network exfiltration APIs (direct, property, and bracket/computed access).
-  const scriptBlocks = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+  const scriptBlocks = [...html.matchAll(SCRIPT_BLOCK_RE)].map((m) => m[1]);
   const executableCode = normalizeJsForScan([...scriptBlocks, ...inlineHandlers].join("\n"));
   const exfilPatterns = [
     { label: "fetch()", re: /\bfetch\s*\(/i },
@@ -326,8 +377,9 @@ export function validateHtml(html) {
   if (!/<\/html>\s*$/i.test(text)) {
     throw new Error("Generated output is not a full HTML document: missing closing </html>.");
   }
-  assertNoExternalOrDangerousHtml(text);
-  return enforceAndInjectOfflineCspMeta(text);
+  const openingTags = scanOpeningTags(text);
+  assertNoExternalOrDangerousHtml(text, openingTags);
+  return enforceAndInjectOfflineCspMeta(text, openingTags);
 }
 
 function desensitizePath(filePath) {

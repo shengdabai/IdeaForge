@@ -592,7 +592,7 @@ export async function validateImageFile(imagePath) {
       || /\bon[a-z]+\s*=/i.test(decodedSvg)
       || /<foreignObject\b/i.test(decodedSvg)
       || /<!ENTITY\b/i.test(decodedSvg)
-      || /<(?:image|feImage|use)\b[^>]*(?:xlink:)?href\s*=\s*["']?\s*(?:https?:|\/\/)/i.test(decodedSvg)
+      || /<(?:image|feImage|use)\b(?:"[^"]*"|'[^']*'|[^'">])*(?:xlink:)?href\s*=\s*["']?\s*(?:https?:|\/\/)/i.test(decodedSvg)
       || /@import\b/i.test(decodedSvg)
       || /url\(\s*["']?\s*(?:https?:|\/\/)/i.test(decodedSvg)) {
       throw new Error("Rejected SVG file containing active scripts, external references, event handlers, foreignObject, or XML entities.");
