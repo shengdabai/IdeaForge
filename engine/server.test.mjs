@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { stripHtmlFence, validateHtml } from "./generate.mjs";
+import { OFFLINE_CSP_META, stripHtmlFence, validateHtml } from "./generate.mjs";
 import { __test__ as forgeInternals, serve } from "./forge.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -17,11 +17,14 @@ function closeServer(server) {
   return new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
 }
 
-test("model output with text after </html> still validates as a full document", () => {
+test("model output with text after </html> still validates and injects offline CSP meta", () => {
   const document = "<!DOCTYPE html><html><head><title>t</title></head><body>x</body></html>";
-  assert.equal(validateHtml(stripHtmlFence(`Sure, here it is:\n\`\`\`html\n${document}\n\`\`\`\nLet me know if you want changes.`)), document);
-  assert.equal(validateHtml(stripHtmlFence(`${document}\n\n注：以上为完整页面。`)), document);
-  assert.equal(validateHtml(stripHtmlFence(`\`\`\`html\n${document}\n\`\`\``)), document);
+  const expected = `<!DOCTYPE html><html><head>${OFFLINE_CSP_META}<title>t</title></head><body>x</body></html>`;
+  assert.equal(validateHtml(stripHtmlFence(`Sure, here it is:\n\`\`\`html\n${document}\n\`\`\`\nLet me know if you want changes.`)), expected);
+  assert.equal(validateHtml(stripHtmlFence(`${document}\n\n注：以上为完整页面。`)), expected);
+  assert.equal(validateHtml(stripHtmlFence(`\`\`\`html\n${document}\n\`\`\``)), expected);
+  // Already containing the strict offline CSP meta is idempotent (not duplicated).
+  assert.equal(validateHtml(expected), expected);
   assert.throws(() => validateHtml(stripHtmlFence("<!DOCTYPE html><html><body>unterminated")), /missing closing <\/html>/u);
   assert.throws(() => validateHtml(stripHtmlFence("Here is a summary instead of a page.")), /must start with <!DOCTYPE/u);
 });
@@ -104,14 +107,17 @@ test("the CLI entry point runs through a symlink and can be imported without a s
 });
 
 test("the dashboard labels its controls, announces status, and blocks double submission", async () => {
-  const dashboard = await readFile(new URL("../index.html", import.meta.url), "utf8");
-  assert.match(dashboard, /<label for="inp" class="sr-only">/u);
-  assert.match(dashboard, /<label for="engine" class="sr-only">/u);
-  assert.match(dashboard, /id="status" role="status" aria-live="polite"/u);
-  assert.match(dashboard, /class="chev" aria-hidden="true"/u);
-  assert.match(dashboard, /goEl\.disabled=true;/u);
-  assert.match(dashboard, /finally\{\s*goEl\.disabled=false;/u);
-  assert.match(dashboard, /focus-visible\{outline:/u);
+  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  const css = await readFile(new URL("../dashboard.css", import.meta.url), "utf8");
+  const js = await readFile(new URL("../dashboard.js", import.meta.url), "utf8");
+  assert.match(html, /<label for="inp" class="sr-only">/u);
+  assert.match(html, /<label for="engine" class="sr-only">/u);
+  assert.match(html, /id="status" role="status" aria-live="polite"/u);
+  assert.match(js, /chev\.setAttribute\('aria-hidden',\s*'true'\)/u);
+  assert.match(js, /if\s*\(isGenerating\)\s*return;/u);
+  assert.match(js, /goEl\.disabled\s*=\s*controlsLocked;/u);
+  assert.match(js, /finally\s*\{[\s\S]*isGenerating\s*=\s*false;/u);
+  assert.match(css, /:focus-visible\s*\{\s*outline:/u);
 });
 
 test("generate payload input must be a string", () => {
@@ -145,14 +151,15 @@ test("static pages are served with correct image content types", async () => {
 });
 
 test("dashboard card links percent-encode path segments so % and # in file names stay reachable", async () => {
-  const dashboard = await readFile(new URL("../index.html", import.meta.url), "utf8");
-  const source = dashboard.match(/function hrefFor\(htmlPath\)\{[\s\S]*?\n\}/u)?.[0];
-  assert.ok(source, "hrefFor must exist in index.html");
+  const dashboard = await readFile(new URL("../dashboard.js", import.meta.url), "utf8");
+  const source = dashboard.match(/function hrefFor\(htmlPath\)\s*\{[\s\S]*?\n\}/u)?.[0];
+  assert.ok(source, "hrefFor must exist in dashboard.js");
   const hrefFor = new Function(`${source}; return hrefFor;`)();
   assert.equal(hrefFor("pages/分类/100%完成#1.html"), "pages/%E5%88%86%E7%B1%BB/100%25%E5%AE%8C%E6%88%90%231.html");
   assert.equal(decodeURIComponent(hrefFor("pages/分类/100%完成#1.html")), "pages/分类/100%完成#1.html");
   assert.equal(hrefFor("templates/golden.html"), "templates/golden.html");
   assert.equal(hrefFor("/abs/a b.html"), "file:///abs/a%20b.html");
   assert.equal(hrefFor("https://example.com/x?y=1"), "https://example.com/x?y=1");
+  assert.equal(hrefFor("//evil.example/x"), "#");
   assert.equal(hrefFor(""), "#");
 });

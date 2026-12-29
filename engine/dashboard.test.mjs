@@ -4,25 +4,39 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import vm from "node:vm";
 import { serve } from "./forge.mjs";
 
-test("secondary dashboard text has readable contrast on its dark surfaces", async () => {
-  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
-  const token = (name) => {
-    const value = html.match(new RegExp(`--${name}:\\s*(#[a-f0-9]{6})`, "i"))?.[1];
-    assert.ok(value, `${name} token must exist`);
-    return value;
-  };
-  const luminance = (color) => {
-    const channels = color.slice(1).match(/../g).map((channel) => {
-      const value = parseInt(channel, 16) / 255;
-      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-    });
-    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
-  };
-  const foreground = luminance(token("ink3"));
-  for (const background of [token("bg"), token("card"), token("card2"), "#1a1d29"]) {
-    const ratio = (foreground + 0.05) / (luminance(background) + 0.05);
-    assert.ok(ratio >= 4.5, `Secondary text contrast on ${background} is ${ratio.toFixed(2)}:1`);
+function luminance(color) {
+  const channels = color.slice(1).match(/../g).map((channel) => {
+    const value = parseInt(channel, 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+}
+
+test("secondary dashboard and golden template text have readable contrast on dark surfaces", async () => {
+  for (const rel of ["../dashboard.css", "../templates/golden.html"]) {
+    const text = await readFile(new URL(rel, import.meta.url), "utf8");
+    const token = (name) => {
+      const value = text.match(new RegExp(`--${name}:\\s*(#[a-f0-9]{6})`, "i"))?.[1];
+      assert.ok(value, `${name} token must exist in ${rel}`);
+      return value;
+    };
+    const foreground = luminance(token("ink3"));
+    for (const background of [token("bg"), token("card"), token("card2"), "#1a1d29"]) {
+      const ratio = (foreground + 0.05) / (luminance(background) + 0.05);
+      assert.ok(ratio >= 4.5, `Secondary text contrast in ${rel} on ${background} is ${ratio.toFixed(2)}:1`);
+    }
   }
+});
+
+test("dashboard uses external scripts and styles with zero inline code or innerHTML", async () => {
+  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  const script = await readFile(new URL("../dashboard.js", import.meta.url), "utf8");
+  assert.doesNotMatch(html, /<style\b/i, "Dashboard must not embed inline <style>");
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, "Dashboard must not embed inline <script>");
+  assert.doesNotMatch(html, /\bstyle=/i, "Dashboard HTML must not use inline style attributes");
+  assert.match(html, /<script src="theme-init\.js"><\/script>\s*<link rel="stylesheet" href="dashboard\.css">/);
+  assert.match(html, /<script src="dashboard\.js" defer><\/script>/);
+  assert.doesNotMatch(script, /\binnerHTML\b/, "dashboard.js must never use innerHTML");
 });
 
 test("generation controls have accessible names and announce status changes", async () => {
@@ -33,19 +47,40 @@ test("generation controls have accessible names and announce status changes", as
 });
 
 async function dashboardContext() {
-  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
-  const script = html.match(/<script>([\s\S]*?)<\/script>/i)?.[1];
-  assert.ok(script, "Dashboard must contain its script");
+  const script = await readFile(new URL("../dashboard.js", import.meta.url), "utf8");
   const elements = new Map();
+  const makeElement = (id) => ({
+    id,
+    value: "",
+    textContent: "",
+    disabled: false,
+    classList: { add() {}, remove() {}, contains: () => false },
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+    replaceChildren(...nodes) {
+      this.textContent = nodes.map((n) => (typeof n === "string" ? n : n?.textContent || "")).join("");
+    },
+  });
   const context = vm.createContext({
     document: {
       getElementById(id) {
-        if (!elements.has(id)) elements.set(id, { value: "", addEventListener() {} });
+        if (!elements.has(id)) elements.set(id, makeElement(id));
         return elements.get(id);
+      },
+      createElement(tag) {
+        return makeElement(tag);
+      },
+      createTextNode(text) {
+        return { textContent: String(text) };
       },
     },
     location: { hash: "", pathname: "/", search: "" },
     URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
     // Do not fetch real data or render a browser DOM in these URL behavior tests.
     fetch: () => new Promise(() => {}),
   });
@@ -73,7 +108,7 @@ test("dashboard links open local filenames containing URL punctuation", async ()
       assert.equal(await response.text(), `<!DOCTYPE html><title>${filename}</title>`);
     }
   } finally {
-    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     await rm(directory, { recursive: true, force: true });
   }
 });
@@ -99,17 +134,24 @@ test("a dashboard opened without its token says where the launcher shows the URL
   element("inp").value = "a synthetic idea";
   element("engine").value = "codex";
   await element("go").onclick();
-  const message = element("status").innerHTML;
+  const message = element("status").textContent;
   assert.match(message, /缺少本次服务的访问令牌/);
   assert.match(message, /forge serve/);
   assert.match(message, /start-dashboard\.command/);
   assert.match(message, /终端/);
 });
 
-test("dashboard links reject executable URL schemes and control characters", async () => {
+test("dashboard links reject executable URL schemes, protocol-relative URLs, and control characters", async () => {
   const context = await dashboardContext();
-  for (const value of ["javascript://example/%0Aalert(1)", "JaVaScRiPt://example/%0Aalert(1)",
-    "data://text/html,<script>alert(1)</script>", "vbscript://example/run", "java\nscript://example/run"]) {
+  for (const value of [
+    "javascript://example/%0Aalert(1)",
+    "JaVaScRiPt://example/%0Aalert(1)",
+    "data://text/html,<script>alert(1)</script>",
+    "vbscript://example/run",
+    "java\nscript://example/run",
+    "//evil.example/payload.html",
+    "///evil.example/payload.html",
+  ]) {
     context.inputPath = value;
     assert.equal(vm.runInContext("hrefFor(inputPath)", context), "#", value);
   }

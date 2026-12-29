@@ -3,18 +3,20 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none';">
 <title>平台：现代世界最厉害的商业模式 · 深度分析</title>
 <style>
   :root{
+    color-scheme:dark;
     --bg:#0d0e12; --bg2:#13151b; --card:#181a22; --card2:#1e2129;
-    --line:#262a35; --ink:#e8eaf0; --ink2:#a7adbd; --ink3:#6f7689;
+    --line:#262a35; --ink:#e8eaf0; --ink2:#b2b8c9; --ink3:#9aa4b8;
     --acc:#7c9cff; --acc2:#5ad1c4; --warn:#ff8b6b; --bad:#ff6b8b; --good:#5ad17e;
     --r:16px;
     --serif:"Songti SC","Noto Serif SC",serif;
     --sans:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  html{scroll-behavior:smooth}
+  html{scroll-behavior:smooth;background:var(--bg)}
   body{background:radial-gradient(1200px 600px at 80% -10%,#1a1d29 0%,var(--bg) 55%);
     color:var(--ink);font-family:var(--sans);line-height:1.75;-webkit-font-smoothing:antialiased;
     padding:0 0 120px}
@@ -23,8 +25,7 @@
   /* header */
   header{padding:72px 0 40px;border-bottom:1px solid var(--line);margin-bottom:56px}
   .kicker{font-size:13px;letter-spacing:.14em;color:var(--acc);text-transform:uppercase;font-weight:600}
-  h1{font-family:var(--serif);font-size:clamp(34px,6vw,56px);line-height:1.15;margin:18px 0 22px;
-    background:linear-gradient(180deg,#fff,#b9c0d4);-webkit-background-clip:text;background-clip:text;color:transparent}
+  h1{font-family:var(--serif);font-size:clamp(30px,6vw,54px);line-height:1.35;margin:18px 0 22px;color:#f3f5fa;overflow-wrap:anywhere}
   .sub{color:var(--ink2);font-size:18px;max-width:680px}
   .meta{display:flex;gap:10px;flex-wrap:wrap;margin-top:28px}
   .tag{font-size:12.5px;color:var(--ink2);background:var(--card);border:1px solid var(--line);
@@ -44,21 +45,32 @@
   .lead{font-size:17px;color:var(--ink)}
 
   /* cards */
-  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:24px 26px;margin:18px 0}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:24px 26px;margin:18px 0;min-width:0;overflow-wrap:anywhere}
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
   .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
   @media(max-width:720px){.grid2,.grid3{grid-template-columns:1fr}}
 
   /* two-sided market viz */
   .market{display:flex;align-items:center;justify-content:center;gap:0;padding:30px 10px;text-align:center}
-  .side{flex:1;background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:22px 14px}
+  .side{flex:1;min-width:0;background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:22px 14px}
   .side .ico{font-size:30px}
   .side b{display:block;margin-top:8px;font-size:15px;color:#fff}
   .side span{font-size:12.5px;color:var(--ink3)}
   .hub{flex:none;width:120px;display:grid;place-items:center;position:relative}
   .hub .core{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#0a0a0a;font-weight:700;
-    border-radius:12px;padding:14px 8px;font-size:14px;box-shadow:0 0 40px rgba(124,156,255,.35);z-index:2}
+    border-radius:12px;padding:14px 10px;font-size:14px;box-shadow:0 0 40px rgba(124,156,255,.35);z-index:2}
   .hub .ln{position:absolute;top:50%;height:2px;background:linear-gradient(90deg,transparent,var(--acc),transparent);width:100%;opacity:.5}
+  @media(max-width:640px){
+    .wrap{padding:0 16px}
+    header{padding:44px 0 28px;margin-bottom:36px}
+    .card{padding:18px 16px}
+    .me{padding:22px 16px 14px !important}
+    .market{flex-direction:column;gap:14px;padding:16px 4px}
+    .side{width:100%}
+    .hub{width:100%;padding:8px 0}
+    .hub .ln{width:2px;height:100%;top:0;left:50%;transform:translateX(-50%);background:linear-gradient(180deg,transparent,var(--acc),transparent)}
+    .ins{flex-direction:column;gap:6px}
+  }
 
   /* flywheel */
   .fly{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;padding:8px 0}
@@ -88,7 +100,7 @@
   .me .eyebrow .num{background:var(--acc2)}
   .ins{display:flex;gap:16px;padding:18px 0;border-top:1px dashed var(--line)}
   .ins:first-of-type{border-top:none}
-  .ins .n{font-family:var(--serif);font-size:22px;color:var(--acc2);flex:none;width:34px;line-height:1.3}
+  .ins .n{font-family:var(--serif);font-size:22px;color:var(--acc2);flex:none;width:34px;line-height:1.35}
   .ins h4{font-size:16px;color:#fff;margin-bottom:5px}
   .ins p{font-size:14.5px;margin:4px 0}
   .ins .do{font-size:13px;color:var(--acc2);margin-top:6px}
@@ -108,19 +120,24 @@
   nav.toc{position:fixed;right:26px;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:14px;z-index:50}
   nav.toc a{width:9px;height:9px;border-radius:50%;background:var(--line);transition:.2s;display:block}
   nav.toc a:hover,nav.toc a.on{background:var(--acc);transform:scale(1.3)}
+  nav.toc a:focus-visible{outline:2px solid var(--acc);outline-offset:3px}
   @media(max-width:980px){nav.toc{display:none}}
+  @media(prefers-reduced-motion:reduce){
+    html{scroll-behavior:auto}
+    *,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important}
+  }
 </style>
 </head>
 <body>
 
-<nav class="toc">
-  <a href="#s1" title="崛起与本质"></a>
-  <a href="#s2" title="运作机制"></a>
-  <a href="#s3" title="衰败化"></a>
-  <a href="#s4" title="控制手段"></a>
-  <a href="#s5" title="影响与监管"></a>
-  <a href="#s6" title="关键洞察"></a>
-  <a href="#s7" title="结合你的处境"></a>
+<nav class="toc" aria-label="章节导航">
+  <a href="#s1" title="崛起与本质" aria-label="跳转到第1节：崛起与本质"></a>
+  <a href="#s2" title="运作机制" aria-label="跳转到第2节：运作机制"></a>
+  <a href="#s3" title="衰败化" aria-label="跳转到第3节：衰败化"></a>
+  <a href="#s4" title="控制手段" aria-label="跳转到第4节：控制手段"></a>
+  <a href="#s5" title="影响与监管" aria-label="跳转到第5节：影响与监管"></a>
+  <a href="#s6" title="关键洞察" aria-label="跳转到第6节：关键洞察"></a>
+  <a href="#s7" title="结合你的处境" aria-label="跳转到第7节：结合你的处境"></a>
 </nav>
 
 <div class="wrap">
@@ -304,7 +321,7 @@
 
 <footer>
   Generated by <strong>IdeaForge</strong> · idea → self-contained visual page<br>
-  Golden reference template · 黄金范本 v1.0
+  Golden reference template · 黄金范本 v2.0
 </footer>
 </div>
 

@@ -1,21 +1,32 @@
 #!/usr/bin/env node
 import http from "node:http";
 import { execFile, spawn } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { copyFile, lstat, mkdir, open, opendir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ingest, resolveImagePath } from "./ingest.mjs";
+import { ingest, looksLikeImagePath, resolveImagePath } from "./ingest.mjs";
 import { assertLocalProfileReady, generateHtml } from "./generate.mjs";
+import { killActiveProcesses } from "./run-process.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const PAGES_DIR = path.join(ROOT, "pages");
 const PAGES_JSON = path.join(ROOT, "pages.json");
 const INPUTS_DIR = path.join(ROOT, "inputs");
+const APP_VERSION = "2.0.0";
 const DEFAULT_PORT = 8765;
+const DEFAULT_MAX_CONCURRENT = 2;
+const MAX_INPUT_CHARS = 50_000;
 const ENGINES = new Set(["codex", "claude", "ollama"]);
+const ALLOWED_GENERATE_KEYS = new Set(["input", "engine"]);
+const DASHBOARD_ASSETS = new Set(["index.html", "dashboard.css", "dashboard.js", "theme-init.js"]);
+const DASHBOARD_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self';";
+const SANDBOXED_PAGE_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts;";
+const DATA_CSP = "default-src 'none'; frame-ancestors 'none';";
 const DEFAULT_CATEGORY = "炼金成品";
 const INDEX_LOCK_TIMEOUT_MS = 5_000;
 // A lock file that is empty or unparseable is only treated as abandoned once it
@@ -51,10 +62,20 @@ function usage() {
   ].join("\n");
 }
 
-export async function classifyInput(input) {
+export async function classifyInput(input, { restrictToWorkspace = false } = {}) {
   const value = String(input || "").trim();
   if (/^https?:\/\//i.test(value)) return "url";
-  if (await resolveImagePath(value)) return "image";
+  if (await resolveImagePath(value, { restrictToWorkspace })) return "image";
+  if (restrictToWorkspace && looksLikeImagePath(value)) {
+    const looksExternal = value.startsWith("/")
+      || value.startsWith("~/")
+      || value.startsWith("../")
+      || value.includes("..\\")
+      || Boolean(await resolveImagePath(value, { restrictToWorkspace: false }));
+    if (looksExternal) {
+      throw new HttpError(403, "Image paths via HTTP API must stay within the project workspace.");
+    }
+  }
   return "text";
 }
 
@@ -453,7 +474,16 @@ async function appendPageIndexes(entries) {
 
 function sourceFromRecord(record) {
   if (record.sourceUrl) return record.sourceUrl;
-  if (record.type === "image") return record.archivedImage || record.imagePath || "本地图片";
+  if (record.type === "image") {
+    if (record.archivedImage) {
+      const rel = path.relative(ROOT, path.resolve(record.archivedImage));
+      if (rel && !rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel)) {
+        return rel.split(path.sep).join("/");
+      }
+      return path.basename(record.archivedImage);
+    }
+    return record.imagePath ? path.basename(record.imagePath) : "本地图片";
+  }
   return "本地文本";
 }
 
@@ -507,18 +537,21 @@ async function openFile(filePath) {
   child.unref();
 }
 
-export async function forge(input, { engine = "codex", ingestOnly = false, shouldOpen = true } = {}) {
+export async function forge(
+  input,
+  { engine = "codex", ingestOnly = false, shouldOpen = true, signal, restrictToWorkspace = false } = {},
+) {
   // Reject an unknown engine before ingest runs: otherwise a bad engine name
   // still fetches the URL / copies the image and writes an archive record.
   if (!ingestOnly && !ENGINES.has(String(engine || "").trim().toLowerCase())) {
     throw new HttpError(400, `Unknown engine "${engine}". Expected one of: ${[...ENGINES].join(", ")}.`);
   }
-  const type = await classifyInput(input);
+  const type = await classifyInput(input, { restrictToWorkspace });
   if (!ingestOnly) await assertLocalProfileReady();
-  const record = await ingest(input, type);
+  const record = await ingest(input, type, { restrictToWorkspace, signal });
   if (ingestOnly) return { mode: "ingest-only", record };
 
-  const html = injectProvenance(await generateHtml(record, engine), record);
+  const html = injectProvenance(await generateHtml(record, engine, { signal }), record);
   const title = extractTitle(html, record.title);
   const { slug, filePath } = await writeNewPage(slugify(title, slugify(record.title, "page")), html);
 
@@ -836,19 +869,47 @@ function parseGeneratePayload(body) {
     throw new HttpError(400, "Request body must be valid JSON.");
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new HttpError(400, "Request body must be a JSON object.");
+  for (const key of Object.keys(payload)) {
+    if (!ALLOWED_GENERATE_KEYS.has(key)) {
+      throw new HttpError(400, `Unsupported field "${key}": custom endpoints and BYOK overrides are not permitted.`);
+    }
+  }
   if (payload.input !== undefined && payload.input !== null && typeof payload.input !== "string") {
     throw new HttpError(400, "Field input must be a string.");
   }
   const input = String(payload.input ?? "").trim();
   if (!input) throw new HttpError(400, "Missing required field: input");
+  if (input.length > MAX_INPUT_CHARS) {
+    throw new HttpError(400, `Input exceeds maximum length of ${MAX_INPUT_CHARS.toLocaleString("en-US")} characters.`);
+  }
   // An omitted engine means the default; an empty or non-string engine is a client error.
   const engine = payload.engine === undefined ? "codex" : typeof payload.engine === "string" ? payload.engine.trim().toLowerCase() : "";
   if (!ENGINES.has(engine)) throw new HttpError(400, `Unknown engine "${payload.engine}". Expected one of: ${[...ENGINES].join(", ")}.`);
   return { input, engine };
 }
 
-function sendJson(res, statusCode, data) {
-  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+function stripHostPaths(text) {
+  return String(text || "")
+    .replace(/(?:\/(?:Users|home|private|var|tmp|etc|opt|Library)\/[^\s"'<>:;]+)/g, "<path>")
+    .replace(/[A-Za-z]:\\[^\s"'<>:;]+/g, "<path>");
+}
+
+function sanitizeClientError(error, statusCode) {
+  if (statusCode >= 500) {
+    console.error(`[IdeaForge] server error: ${error?.stack || error?.message || error}`);
+    return "Generation failed due to an internal server error. Check the local server terminal for details.";
+  }
+  return stripHostPaths(error?.message || "Request failed.");
+}
+
+function sendJson(res, statusCode, data, extraHeaders = {}) {
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    ...extraHeaders,
+  });
   res.end(`${JSON.stringify(data, null, 2)}\n`);
 }
 
@@ -859,25 +920,6 @@ function isSensitiveStaticPath(relativePath) {
     || /\.(?:key|pem)$/i.test(part));
 }
 
-// DNS-rebinding / cross-site guard (ported from the live engine): every request,
-// GET included, must address the loopback listener by its own host:port, and any
-// Origin / Sec-Fetch-Site header must say same-origin. The one exception is a
-// top-level document navigation (a user clicking a link from another local tool):
-// read-only GETs are already protected by CORS and /generate by the header token.
-function isTrustedLocalRequest(req) {
-  // A wrong Host is answered with 421 by the request handler, so it is not rejected here.
-  const host = typeof req.headers.host === "string" ? req.headers.host : "";
-  if (typeof req.url !== "string" || !req.url.startsWith("/") || req.url.startsWith("//") || req.url.includes("\\")) return false;
-  const isDocumentNavigation = req.method === "GET"
-    && req.headers["sec-fetch-mode"] === "navigate"
-    && req.headers["sec-fetch-dest"] === "document";
-  if (isDocumentNavigation) return true;
-  const origin = req.headers.origin;
-  if (origin !== undefined && origin !== `http://${host.toLowerCase()}`) return false;
-  const site = req.headers["sec-fetch-site"];
-  return site === undefined || site === "same-origin" || site === "none";
-}
-
 function isInputArchivePath(relativePath) {
   const normalized = relativePath.split(path.sep).join("/");
   return /^inputs\/[^/]+\.json$/iu.test(normalized);
@@ -885,7 +927,7 @@ function isInputArchivePath(relativePath) {
 
 function isAllowedStaticPath(relativePath) {
   const normalized = relativePath.split(path.sep).join("/");
-  return normalized === "index.html"
+  return DASHBOARD_ASSETS.has(normalized)
     || normalized === "pages.json"
     || normalized.startsWith("pages/")
     || normalized.startsWith("templates/")
@@ -922,9 +964,9 @@ async function serveStatic(req, res) {
   }
   try {
     const [rootPath, resolvedFilePath] = await Promise.all([realpath(ROOT), realpath(filePath)]);
-    const resolvedRelative = path.relative(rootPath, resolvedFilePath);
+    const resolvedRelative = path.relative(rootPath, resolvedFilePath).split(path.sep).join("/");
     const inputRouteChangedClass = isInputArchivePath(relative) && !isInputArchivePath(resolvedRelative);
-    if (!resolvedRelative || resolvedRelative.startsWith(`..${path.sep}`) || path.isAbsolute(resolvedRelative)
+    if (!resolvedRelative || resolvedRelative.startsWith("../") || resolvedRelative === ".." || path.isAbsolute(resolvedRelative)
       || isSensitiveStaticPath(resolvedRelative) || !isAllowedStaticPath(resolvedRelative) || inputRouteChangedClass) {
       res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       res.end("Forbidden");
@@ -935,17 +977,21 @@ async function serveStatic(req, res) {
     const body = await readFile(resolvedFilePath);
     // Imported/model-authored documents may run scripts, but must never share
     // the Dashboard's origin and read private archives or its in-memory token.
-    // Check both names so a symlink cannot turn an untrusted route into a dashboard.
-    const isDashboard = relative === "index.html" && resolvedRelative === "index.html";
+    // Check both names so a symlink cannot turn an untrusted route into a dashboard asset.
+    const isDashboardAsset = DASHBOARD_ASSETS.has(relative) && resolvedRelative === relative;
+    const isJsonData = relative === "pages.json" || isInputArchivePath(relative);
+    const csp = isDashboardAsset ? DASHBOARD_CSP : (isJsonData ? DATA_CSP : SANDBOXED_PAGE_CSP);
     res.writeHead(200, {
       "Content-Type": contentType(resolvedFilePath),
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": `frame-ancestors 'none';${isDashboard ? "" : " sandbox allow-scripts;"}`,
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": csp,
     });
-    res.end(body);
+    if (req.method === "HEAD") res.end();
+    else res.end(body);
   } catch {
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
     res.end("Not found");
   }
 }
@@ -954,14 +1000,16 @@ export async function serve({
   port = DEFAULT_PORT,
   token = process.env.IDEAFORGE_DASHBOARD_TOKEN || randomBytes(32).toString("base64url"),
   forgePage = forge,
+  maxConcurrent = DEFAULT_MAX_CONCURRENT,
+  registerSignals = false,
 } = {}) {
   if (typeof token !== "string" || !token) throw new Error("Dashboard token must be a non-empty string.");
+  const activeTasks = new Map();
+  const startedAt = Date.now();
+
   const server = http.createServer(async (req, res) => {
-    if (!isTrustedLocalRequest(req)) {
-      sendJson(res, 403, { error: "Only trusted loopback requests are allowed" });
-      return;
-    }
     try {
+      // 1. Validate Host first so DNS-rebinding / misdirected hosts always receive 421 before Origin 403.
       const address = server.address();
       const actualPort = typeof address === "object" && address ? address.port : port;
       const host = String(req.headers.host || "").toLowerCase();
@@ -970,9 +1018,13 @@ export async function serve({
         res.end("Misdirected request");
         return;
       }
-      if (!req.url.startsWith("/") || req.url.startsWith("//") || req.url.includes("\\")) {
+
+      // 2. Validate request target shape.
+      if (typeof req.url !== "string" || !req.url.startsWith("/") || req.url.startsWith("//") || req.url.includes("\\")) {
         throw requestError(400, "Invalid request target.");
       }
+
+      // 3. Validate Origin / Sec-Fetch-Site (same-origin local guard; read-only document navigations permitted).
       const origin = req.headers.origin;
       const site = req.headers["sec-fetch-site"];
       const isDocumentNavigation = req.method === "GET"
@@ -982,29 +1034,146 @@ export async function serve({
         || (site !== undefined && site !== "same-origin" && site !== "none"))) {
         throw requestError(403, "Only same-origin local requests are allowed.");
       }
-      if (req.method === "POST" && req.url === "/generate") {
+
+      const urlObj = new URL(req.url, `http://${host}`);
+      const pathname = urlObj.pathname;
+
+      if ((req.method === "GET" || req.method === "HEAD") && pathname === "/api/health") {
+        const profileReady = await assertLocalProfileReady().then(() => true, () => false);
+        const payload = {
+          status: "ok",
+          version: APP_VERSION,
+          activeGenerations: activeTasks.size,
+          maxConcurrent,
+          profileReady,
+          engines: [...ENGINES],
+          uptimeSeconds: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+        };
+        if (req.method === "HEAD") {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          res.end();
+        } else {
+          sendJson(res, 200, payload);
+        }
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/generate") {
         if (!isAuthorized(req, token)) {
           sendJson(res, 401, { error: "Missing or invalid X-Forge-Token." });
           return;
         }
+        if (activeTasks.size >= maxConcurrent) {
+          sendJson(res, 429, { error: `Too many concurrent generation requests (limit: ${maxConcurrent}). Please wait or cancel an active task.` });
+          return;
+        }
         const { input, engine } = parseGeneratePayload(await readRequestBody(req));
-        const result = await forgePage(input, { engine, ingestOnly: false, shouldOpen: false });
-        sendJson(res, 200, result.entry);
+        const requestedId = typeof req.headers["x-forge-task-id"] === "string" ? req.headers["x-forge-task-id"].trim() : "";
+        const taskId = /^[A-Za-z0-9_-]{8,64}$/.test(requestedId) && !activeTasks.has(requestedId)
+          ? requestedId
+          : randomUUID();
+        const controller = new AbortController();
+        activeTasks.set(taskId, { controller, engine, startedAt: Date.now() });
+
+        const onDisconnect = () => {
+          if (!res.writableEnded && !controller.signal.aborted) {
+            controller.abort();
+          }
+        };
+        res.on("close", onDisconnect);
+
+        try {
+          const result = await forgePage(input, {
+            engine,
+            ingestOnly: false,
+            shouldOpen: false,
+            signal: controller.signal,
+            restrictToWorkspace: true,
+          });
+          if (!res.writableEnded) {
+            sendJson(res, 200, { ...result.entry, taskId }, { "X-Forge-Task-Id": taskId });
+          }
+        } catch (error) {
+          if (controller.signal.aborted || error?.aborted) {
+            if (!res.writableEnded) {
+              sendJson(res, 499, { error: "Generation cancelled.", cancelled: true, taskId }, { "X-Forge-Task-Id": taskId });
+            }
+            return;
+          }
+          throw error;
+        } finally {
+          res.off("close", onDisconnect);
+          activeTasks.delete(taskId);
+        }
         return;
       }
+
+      const cancelMatch = req.method === "POST" ? pathname.match(/^\/generate\/([A-Za-z0-9_-]{1,64})\/cancel$/) : null;
+      if (cancelMatch) {
+        if (!isAuthorized(req, token)) {
+          sendJson(res, 401, { error: "Missing or invalid X-Forge-Token." });
+          return;
+        }
+        const taskId = cancelMatch[1];
+        const task = activeTasks.get(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: "Active generation task not found." });
+          return;
+        }
+        task.controller.abort();
+        sendJson(res, 200, { cancelled: true, taskId });
+        return;
+      }
+
       if (req.method === "GET" || req.method === "HEAD") {
         await serveStatic(req, res);
         return;
       }
-      res.writeHead(405);
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       res.end("Method not allowed");
     } catch (error) {
       if (res.headersSent) {
         res.destroy();
         return;
       }
-      sendJson(res, Number.isInteger(error?.statusCode) ? error.statusCode : 500, { error: error.message });
+      const statusCode = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+      sendJson(res, statusCode, { error: sanitizeClientError(error, statusCode) });
     }
+  });
+
+  // Bound hung sockets while allowing long local model generations (20m engine timeout).
+  server.requestTimeout = 25 * 60 * 1000;
+  server.headersTimeout = 30_000;
+  server.keepAliveTimeout = 10_000;
+
+  const abortAllTasks = () => {
+    for (const task of activeTasks.values()) {
+      task.controller.abort();
+    }
+    activeTasks.clear();
+  };
+
+  let signalCleanup = null;
+  if (registerSignals) {
+    const onShutdown = (sig) => {
+      console.error(`[IdeaForge] received ${sig}; aborting active tasks and shutting down...`);
+      abortAllTasks();
+      killActiveProcesses();
+      server.close(() => process.exit(0));
+      const forceTimer = setTimeout(() => process.exit(0), 3_000);
+      forceTimer.unref?.();
+    };
+    process.once("SIGINT", onShutdown);
+    process.once("SIGTERM", onShutdown);
+    signalCleanup = () => {
+      process.off("SIGINT", onShutdown);
+      process.off("SIGTERM", onShutdown);
+    };
+  }
+
+  server.on("close", () => {
+    abortAllTasks();
+    if (signalCleanup) signalCleanup();
   });
 
   await new Promise((resolve, reject) => {
@@ -1045,7 +1214,7 @@ async function main() {
     return;
   }
   if (args.command === "serve") {
-    await serve({ port: args.port });
+    await serve({ port: args.port, registerSignals: true });
     return;
   }
   if (args.command === "import") {
@@ -1107,4 +1276,6 @@ export const __test__ = {
   archiveReference,
   parseGeneratePayload,
   readRequestBody,
+  sourceFromRecord,
+  sanitizeClientError,
 };
