@@ -69,73 +69,251 @@ export function stripHtmlFence(output) {
   return text;
 }
 
-function hasStrictOfflineCspMeta(html) {
-  const metas = html.matchAll(/<meta\b[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi);
-  for (const match of metas) {
-    const contentMatch = match[0].match(/\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    const policy = (contentMatch?.[1] || contentMatch?.[2] || "").toLowerCase();
-    if (policy.includes("default-src 'none'") && policy.includes("connect-src 'none'")) {
-      return true;
-    }
+const HTML_NAMED_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  colon: ":",
+  tab: "\t",
+  newline: "\n",
+  sol: "/",
+  bsol: "\\",
+  semi: ";",
+  lpar: "(",
+  rpar: ")",
+};
+
+function decodeHtmlEntitiesBounded(input, maxPasses = 3) {
+  let text = String(input || "");
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = text
+      .replace(/&#(?:x([0-9a-f]+)|([0-9]+));?/gi, (match, hex, dec) => {
+        const cp = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return match;
+        return String.fromCodePoint(cp);
+      })
+      .replace(/&([a-z]+);/gi, (match, name) => HTML_NAMED_ENTITIES[name.toLowerCase()] ?? match);
+    if (next === text) break;
+    text = next;
   }
-  return false;
+  return text;
 }
 
-function injectOfflineCspMeta(html) {
-  if (hasStrictOfflineCspMeta(html)) return html;
-  const headMatch = html.match(/<head\b[^>]*>/i);
-  if (headMatch) {
-    const pos = headMatch.index + headMatch[0].length;
-    return `${html.slice(0, pos)}${OFFLINE_CSP_META}${html.slice(pos)}`;
+function decodeCssEscapes(cssText) {
+  return String(cssText || "")
+    .replace(/\\([0-9a-f]{1,6})[ \t\r\n\f]?/gi, (match, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return match;
+      return String.fromCodePoint(cp);
+    })
+    .replace(/\\([^\r\n\f0-9a-f])/gi, "$1");
+}
+
+function normalizeJsForScan(jsText) {
+  let text = String(jsText || "")
+    .replace(/\\u\{([0-9a-f]+)\}/gi, (match, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    })
+    .replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/\\x([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
+  // Collapse simple string literal concatenation (e.g. "fe" + "tch" -> "fetch").
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = text.replace(/(["'`])([^"'`\r\n]*)\1\s*\+\s*(["'`])([^"'`\r\n]*)\3/g, '"$2$4"');
+    if (next === text) break;
+    text = next;
   }
-  const htmlTagMatch = html.match(/<html\b[^>]*>/i);
+  return text;
+}
+
+function extractAttributes(attrString) {
+  const attrs = [];
+  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const match of String(attrString || "").matchAll(re)) {
+    const name = match[1].toLowerCase();
+    const rawValue = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs.push({ name, rawValue });
+  }
+  return attrs;
+}
+
+function enforceAndInjectOfflineCspMeta(html) {
+  const cspMatches = [];
+  for (const match of html.matchAll(/<meta\b([^>]*)>/gi)) {
+    const attrs = extractAttributes(match[1]);
+    const httpEquivAttr = attrs.find((a) => a.name === "http-equiv");
+    if (!httpEquivAttr) continue;
+    const httpEquiv = decodeHtmlEntitiesBounded(httpEquivAttr.rawValue).trim().toLowerCase();
+    if (httpEquiv === "refresh") {
+      throw new Error('Generated HTML rejected: <meta http-equiv="refresh"> is not allowed.');
+    }
+    if (httpEquiv === "content-security-policy-report-only") {
+      throw new Error("Generated HTML rejected: report-only Content-Security-Policy <meta> tag is not allowed.");
+    }
+    if (httpEquiv === "content-security-policy") {
+      const contentAttr = attrs.find((a) => a.name === "content");
+      const policy = decodeHtmlEntitiesBounded(contentAttr?.rawValue || "").replace(/\s+/g, " ").trim();
+      if (policy !== OFFLINE_CSP_POLICY) {
+        throw new Error("Generated HTML rejected: non-standard or weakened Content-Security-Policy <meta> tag is not allowed.");
+      }
+      cspMatches.push({ index: match.index, length: match[0].length, raw: match[0] });
+    }
+  }
+
+  // Verify whether exact OFFLINE_CSP_META is already the first <meta> inside <head>.
+  const headOpen = html.match(/<head\b[^>]*>/i);
+  if (headOpen) {
+    const headEnd = html.search(/<\/head>/i);
+    const headSlice = html.slice(headOpen.index + headOpen[0].length, headEnd === -1 ? html.length : headEnd);
+    const firstMetaInHead = headSlice.match(/<meta\b[^>]*>/i);
+    if (
+      cspMatches.length === 1
+      && firstMetaInHead
+      && headOpen.index + headOpen[0].length + firstMetaInHead.index === cspMatches[0].index
+    ) {
+      return html;
+    }
+  }
+
+  // Strip any existing exact CSP <meta> tags (to prevent duplicates) and inject
+  // OFFLINE_CSP_META as the very first <meta> inside <head>.
+  let cleaned = html;
+  for (let i = cspMatches.length - 1; i >= 0; i -= 1) {
+    const { index, length } = cspMatches[i];
+    cleaned = `${cleaned.slice(0, index)}${cleaned.slice(index + length)}`;
+  }
+
+  const cleanedHead = cleaned.match(/<head\b[^>]*>/i);
+  if (cleanedHead) {
+    const pos = cleanedHead.index + cleanedHead[0].length;
+    return `${cleaned.slice(0, pos)}${OFFLINE_CSP_META}${cleaned.slice(pos)}`;
+  }
+  const htmlTagMatch = cleaned.match(/<html\b[^>]*>/i);
   if (htmlTagMatch) {
     const pos = htmlTagMatch.index + htmlTagMatch[0].length;
-    return `${html.slice(0, pos)}<head>${OFFLINE_CSP_META}</head>${html.slice(pos)}`;
+    return `${cleaned.slice(0, pos)}<head>${OFFLINE_CSP_META}</head>${cleaned.slice(pos)}`;
   }
-  return html;
+  return cleaned;
+}
+
+const URI_ATTRS = new Set([
+  "href",
+  "xlink:href",
+  "src",
+  "action",
+  "formaction",
+  "data",
+  "poster",
+  "background",
+  "cite",
+  "codebase",
+  "manifest",
+  "ping",
+]);
+
+const EXTERNAL_RESOURCE_TAGS = new Set([
+  "script",
+  "link",
+  "img",
+  "image",
+  "feimage",
+  "use",
+  "source",
+  "video",
+  "audio",
+  "track",
+  "form",
+  "button",
+  "input",
+  "body",
+  "table",
+  "td",
+  "th",
+]);
+
+function checkCssForExternalResources(rawCss, contextLabel) {
+  const decodedCss = decodeCssEscapes(decodeHtmlEntitiesBounded(rawCss));
+  if (/@import\b/i.test(decodedCss)) {
+    throw new Error(`Generated HTML rejected: CSS @import in ${contextLabel} violates self-contained offline policy.`);
+  }
+  if (/url\(\s*["']?\s*(?:https?:|\/\/)/i.test(decodedCss)) {
+    throw new Error(`Generated HTML rejected: external CSS url() in ${contextLabel} violates self-contained offline policy.`);
+  }
 }
 
 function assertNoExternalOrDangerousHtml(html) {
-  // 1. Disallow embedded active container tags.
+  // 1. Disallow embedded active container tags and <base> hijacking.
   if (/<(?:iframe|object|embed|applet)\b/i.test(html)) {
     throw new Error("Generated HTML rejected: embedded <iframe>, <object>, <embed>, or <applet> elements are not allowed.");
   }
+  if (/<base\b/i.test(html)) {
+    throw new Error("Generated HTML rejected: <base> tag is not allowed in offline documents.");
+  }
 
-  // 2. Disallow external http(s):// or protocol-relative // resource references.
-  const externalChecks = [
-    { label: "external <script src>", re: /<script\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:|\/\/)/i },
-    { label: "external <link href>", re: /<link\b[^>]*\bhref\s*=\s*["']?\s*(?:https?:|\/\/)/i },
-    { label: "external <img src>", re: /<img\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:|\/\/)/i },
-    { label: "external <img srcset>", re: /<img\b[^>]*\bsrcset\s*=\s*["'][^"']*(?:https?:|\/\/)/i },
-    { label: "external media/source src", re: /<(?:source|video|audio|track)\b[^>]*\bsrc\s*=\s*["']?\s*(?:https?:|\/\/)/i },
-    { label: "external CSS url()", re: /<style\b[^>]*>[\s\S]*?url\(\s*["']?\s*(?:https?:|\/\/)/i },
-  ];
-  for (const { label, re } of externalChecks) {
-    if (re.test(html)) {
-      throw new Error(`Generated HTML rejected: ${label} violates self-contained offline policy.`);
+  // 2. Scan all opening tags and attributes after bounded HTML entity decoding.
+  const inlineHandlers = [];
+  for (const tagMatch of html.matchAll(/<([a-zA-Z][a-zA-Z0-9:-]*)\b([^>]*)>/g)) {
+    const tag = tagMatch[1].toLowerCase();
+    const attrs = extractAttributes(tagMatch[2]);
+    for (const { name, rawValue } of attrs) {
+      const decoded = decodeHtmlEntitiesBounded(rawValue);
+      const compact = decoded.replace(/[\u0000-\u0020]+/g, "");
+
+      if (/^on[a-z]+$/.test(name)) {
+        inlineHandlers.push(decoded);
+      }
+
+      if (name === "style") {
+        checkCssForExternalResources(decoded, "inline style attribute");
+      }
+
+      if (URI_ATTRS.has(name)) {
+        if (/^(?:javascript|vbscript):/i.test(compact) || /^data:text\/html/i.test(compact)) {
+          throw new Error(`Generated HTML rejected: executable ${name} URI is not allowed.`);
+        }
+        if (name === "ping" && /(?:https?:|\/\/)/i.test(compact)) {
+          throw new Error("Generated HTML rejected: external ping attribute violates offline policy.");
+        }
+        if (EXTERNAL_RESOURCE_TAGS.has(tag) && /^(?:https?:|\/\/)/i.test(compact)) {
+          throw new Error(`Generated HTML rejected: external <${tag} ${name}> violates self-contained offline policy.`);
+        }
+      }
+
+      if (name === "srcset" && EXTERNAL_RESOURCE_TAGS.has(tag)) {
+        const candidates = decoded.split(",").map((part) => part.trim().split(/\s+/)[0] || "");
+        for (const candidate of candidates) {
+          const compactCandidate = candidate.replace(/[\u0000-\u0020]+/g, "");
+          if (/^(?:https?:|\/\/|javascript:|vbscript:)/i.test(compactCandidate)) {
+            throw new Error(`Generated HTML rejected: external <${tag} srcset> violates self-contained offline policy.`);
+          }
+        }
+      }
     }
   }
 
-  // 3. Disallow javascript: / vbscript: URIs in attributes.
-  if (/\b(?:href|src|action|formaction|xlink:href|data|poster)\s*=\s*["']?\s*(?:javascript|vbscript)\s*:/i.test(html)) {
-    throw new Error("Generated HTML rejected: executable javascript:/vbscript: URIs are not allowed.");
+  // 3. Scan <style> blocks for @import and external url().
+  for (const styleMatch of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+    checkCssForExternalResources(styleMatch[1], "<style>");
   }
 
-  // 4. Disallow inline network exfiltration APIs inside <script> blocks or inline event handlers.
+  // 4. Disallow inline network exfiltration APIs (direct, property, and bracket/computed access).
   const scriptBlocks = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
-  const inlineHandlers = [...html.matchAll(/\bon[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)].map((m) => m[1] || m[2] || "");
-  const executableCode = [...scriptBlocks, ...inlineHandlers].join("\n");
+  const executableCode = normalizeJsForScan([...scriptBlocks, ...inlineHandlers].join("\n"));
   const exfilPatterns = [
     { label: "fetch()", re: /\bfetch\s*\(/i },
     { label: "XMLHttpRequest", re: /\bXMLHttpRequest\b/i },
-    { label: "navigator.sendBeacon", re: /\bnavigator\s*\.\s*sendBeacon\b/i },
+    { label: "navigator.sendBeacon", re: /\bnavigator\s*(?:\.\s*sendBeacon\b|\[\s*["'`]\s*sendBeacon\s*["'`]\s*\])/i },
+    { label: "computed network API access", re: /\[\s*["'`]\s*(?:fetch|XMLHttpRequest|sendBeacon|WebSocket|EventSource)\s*["'`]\s*\]/i },
+    { label: "global network API reference", re: /\b(?:window|self|globalThis|top|parent)\s*\.\s*(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/i },
     { label: "WebSocket", re: /\bnew\s+WebSocket\b/i },
     { label: "EventSource", re: /\bnew\s+EventSource\b/i },
   ];
   for (const { label, re } of exfilPatterns) {
     if (re.test(executableCode)) {
-      throw new Error(`Generated HTML rejected: inline ${label} network call violates offline security policy.`);
+      throw new Error(`Generated HTML rejected: inline ${label} violates offline security policy.`);
     }
   }
 }
@@ -149,7 +327,7 @@ export function validateHtml(html) {
     throw new Error("Generated output is not a full HTML document: missing closing </html>.");
   }
   assertNoExternalOrDangerousHtml(text);
-  return injectOfflineCspMeta(text);
+  return enforceAndInjectOfflineCspMeta(text);
 }
 
 function desensitizePath(filePath) {

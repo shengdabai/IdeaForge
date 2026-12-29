@@ -108,7 +108,7 @@ function pageText(p) {
 }
 
 function hrefFor(htmlPath) {
-  const value = String(htmlPath || '#');
+  const value = String(htmlPath || '#').trim();
   if (value === '#' || !value) return '#';
   if (/[\u0000-\u001f\u007f]/.test(value)) return '#';
   // Reject protocol-relative URLs (//evil.example) that could redirect off-origin.

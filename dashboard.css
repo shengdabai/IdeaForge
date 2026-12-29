@@ -10,6 +10,7 @@
   --ink3: #9aa4b8;
   --acc: #7c9cff;
   --acc2: #5ad1c4;
+  --btn-ink: #0a0a0a;
   --warn: #f3c66b;
   --bad: #ff7b93;
   --good: #5ad17e;
@@ -30,6 +31,7 @@ html[data-theme="light"] {
   --ink3: #515a70;
   --acc: #3657d6;
   --acc2: #0f766e;
+  --btn-ink: #ffffff;
   --warn: #9a5b00;
   --bad: #b91c3c;
   --good: #15803d;
@@ -249,7 +251,7 @@ select {
 
 button {
   background: linear-gradient(135deg, var(--acc), var(--acc2));
-  color: #0a0a0a;
+  color: var(--btn-ink);
   font-weight: 700;
   border: none;
   cursor: pointer;

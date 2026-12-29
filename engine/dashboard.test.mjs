@@ -12,19 +12,60 @@ function luminance(color) {
   return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
 }
 
-test("secondary dashboard and golden template text have readable contrast on dark surfaces", async () => {
-  for (const rel of ["../dashboard.css", "../templates/golden.html"]) {
-    const text = await readFile(new URL(rel, import.meta.url), "utf8");
-    const token = (name) => {
-      const value = text.match(new RegExp(`--${name}:\\s*(#[a-f0-9]{6})`, "i"))?.[1];
-      assert.ok(value, `${name} token must exist in ${rel}`);
+function contrastRatio(hexA, hexB) {
+  const lumA = luminance(hexA);
+  const lumB = luminance(hexB);
+  const lighter = Math.max(lumA, lumB);
+  const darker = Math.min(lumA, lumB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+test("secondary text and primary buttons have >= 4.5:1 contrast across dark, light, and golden surfaces", async () => {
+  const css = await readFile(new URL("../dashboard.css", import.meta.url), "utf8");
+  const extractTokens = (block, label) => {
+    const get = (name) => {
+      const value = block.match(new RegExp(`--${name}:\\s*(#[a-f0-9]{6})`, "i"))?.[1];
+      assert.ok(value, `${name} token must exist in ${label}`);
       return value;
     };
-    const foreground = luminance(token("ink3"));
-    for (const background of [token("bg"), token("card"), token("card2"), "#1a1d29"]) {
-      const ratio = (foreground + 0.05) / (luminance(background) + 0.05);
-      assert.ok(ratio >= 4.5, `Secondary text contrast in ${rel} on ${background} is ${ratio.toFixed(2)}:1`);
+    return {
+      bg: get("bg"),
+      card: get("card"),
+      card2: get("card2"),
+      ink3: get("ink3"),
+      acc: get("acc"),
+      acc2: get("acc2"),
+      btnInk: get("btn-ink"),
+    };
+  };
+
+  const darkBlock = css.match(/:root\s*\{([\s\S]*?)\}/)?.[1] || "";
+  const lightBlock = css.match(/html\[data-theme="light"\]\s*\{([\s\S]*?)\}/)?.[1] || "";
+  assert.ok(darkBlock && lightBlock, "Both dark (:root) and light theme token blocks must exist");
+
+  for (const [label, tokens, extraBg] of [
+    ["dashboard dark", extractTokens(darkBlock, "dark"), ["#1a1d29"]],
+    ["dashboard light", extractTokens(lightBlock, "light"), []],
+  ]) {
+    for (const bg of [tokens.bg, tokens.card, tokens.card2, ...extraBg]) {
+      const ratio = contrastRatio(tokens.ink3, bg);
+      assert.ok(ratio >= 4.5, `${label} --ink3 contrast on ${bg} is ${ratio.toFixed(2)}:1`);
     }
+    for (const stop of [tokens.acc, tokens.acc2]) {
+      const ratio = contrastRatio(tokens.btnInk, stop);
+      assert.ok(ratio >= 4.5, `${label} primary button --btn-ink contrast on ${stop} is ${ratio.toFixed(2)}:1`);
+    }
+  }
+
+  const golden = await readFile(new URL("../templates/golden.html", import.meta.url), "utf8");
+  const gToken = (name) => {
+    const value = golden.match(new RegExp(`--${name}:\\s*(#[a-f0-9]{6})`, "i"))?.[1];
+    assert.ok(value, `${name} token must exist in golden.html`);
+    return value;
+  };
+  for (const bg of [gToken("bg"), gToken("card"), gToken("card2"), "#1a1d29"]) {
+    const ratio = contrastRatio(gToken("ink3"), bg);
+    assert.ok(ratio >= 4.5, `golden.html --ink3 contrast on ${bg} is ${ratio.toFixed(2)}:1`);
   }
 });
 
@@ -151,6 +192,8 @@ test("dashboard links reject executable URL schemes, protocol-relative URLs, and
     "java\nscript://example/run",
     "//evil.example/payload.html",
     "///evil.example/payload.html",
+    "  //evil.example/x",
+    "  javascript:alert(1)",
   ]) {
     context.inputPath = value;
     assert.equal(vm.runInContext("hrefFor(inputPath)", context), "#", value);

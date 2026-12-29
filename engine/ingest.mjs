@@ -586,12 +586,16 @@ export async function validateImageFile(imagePath) {
     if (!/^<(?:svg|\?xml)\b/i.test(trimmed) || !/<svg\b/i.test(trimmed)) {
       throw new Error("Invalid SVG file: missing <svg> root element.");
     }
-    if (/<script\b/i.test(svgText)
-      || /\bjavascript\s*:/i.test(svgText)
-      || /\bon[a-z]+\s*=/i.test(svgText)
-      || /<foreignObject\b/i.test(svgText)
-      || /<!ENTITY\b/i.test(svgText)) {
-      throw new Error("Rejected SVG file containing active scripts, event handlers, foreignObject, or XML entities.");
+    const decodedSvg = decodeBasicEntities(svgText);
+    if (/<script\b/i.test(decodedSvg)
+      || /\b(?:javascript|vbscript)\s*:/i.test(decodedSvg)
+      || /\bon[a-z]+\s*=/i.test(decodedSvg)
+      || /<foreignObject\b/i.test(decodedSvg)
+      || /<!ENTITY\b/i.test(decodedSvg)
+      || /<(?:image|feImage|use)\b[^>]*(?:xlink:)?href\s*=\s*["']?\s*(?:https?:|\/\/)/i.test(decodedSvg)
+      || /@import\b/i.test(decodedSvg)
+      || /url\(\s*["']?\s*(?:https?:|\/\/)/i.test(decodedSvg)) {
+      throw new Error("Rejected SVG file containing active scripts, external references, event handlers, foreignObject, or XML entities.");
     }
     return { kind: "svg", size: info.size };
   }

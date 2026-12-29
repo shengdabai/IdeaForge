@@ -1,14 +1,14 @@
 // Deterministic fail-closed input/output content moderation guard, plus a
 // pluggable server moderation hook for hosted/commercial deployments.
 
-const ZERO_WIDTH_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0]/gu;
+const ZERO_WIDTH_RE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE0E\uFE0F\uFEFF\uFFA0]/gu;
 
-// Common Latin lookalikes (Cyrillic, Greek, mathematical/fullwidth folded by NFKC).
+// Unambiguous Latin lookalikes (Cyrillic, Greek, Turkish dotless i).
+// Ambiguous Cyrillic letters (р, н, п) are expanded as dual candidates per token below.
 const HOMOGLYPH_MAP = new Map([
   ["\u0430", "a"], ["\u0410", "a"], // Cyrillic а/А
   ["\u0435", "e"], ["\u0415", "e"], // Cyrillic е/Е
   ["\u043E", "o"], ["\u041E", "o"], // Cyrillic о/О
-  ["\u0440", "p"], ["\u0420", "p"], // Cyrillic р/Р
   ["\u0441", "c"], ["\u0421", "c"], // Cyrillic с/С
   ["\u0443", "y"], ["\u0423", "y"], // Cyrillic у/У
   ["\u0445", "x"], ["\u0425", "x"], // Cyrillic х/Х
@@ -17,7 +17,6 @@ const HOMOGLYPH_MAP = new Map([
   ["\u043A", "k"], ["\u041A", "k"], // Cyrillic к/К
   ["\u043C", "m"], ["\u041C", "m"], // Cyrillic м/М
   ["\u0442", "t"], ["\u0422", "t"], // Cyrillic т/Т
-  ["\u043D", "h"], ["\u041D", "h"], // Cyrillic н/Н
   ["\u0432", "b"], ["\u0412", "b"], // Cyrillic в/В
   ["\u0455", "s"], ["\u0405", "s"], // Cyrillic ѕ/Ѕ
   ["\u03B1", "a"], ["\u0391", "a"], // Greek α/Α
@@ -31,6 +30,14 @@ const HOMOGLYPH_MAP = new Map([
   ["\u03C4", "t"], ["\u03A4", "t"], // Greek τ/Τ
   ["\u03C5", "u"], ["\u03A5", "y"], // Greek υ/Υ
   ["\u0131", "i"], // Turkish dotless ı
+]);
+
+// Dual-candidate Cyrillic letters where visual lookalike and phonetic transliteration differ:
+// р -> p (visual) | r (phonetic), н -> h (visual) | n (phonetic), п -> p (phonetic) | n (visual)
+const AMBIGUOUS_CYRILLIC = new Map([
+  ["\u0440", ["p", "r"]], ["\u0420", ["p", "r"]],
+  ["\u043D", ["h", "n"]], ["\u041D", ["h", "n"]],
+  ["\u043F", ["p", "n"]], ["\u041F", ["p", "n"]],
 ]);
 
 // Traditional -> Simplified mapping for CJK moderation matching.
@@ -55,7 +62,7 @@ const NAMED_HTML_ENTITIES = {
 
 function decodeHtmlEntities(input) {
   let text = String(input || "");
-  for (let pass = 0; pass < 2; pass += 1) {
+  for (let pass = 0; pass < 3; pass += 1) {
     const next = text
       .replace(/&#(?:x([0-9a-f]+)|([0-9]+));?/gi, (match, hex, dec) => {
         const cp = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10);
@@ -69,11 +76,24 @@ function decodeHtmlEntities(input) {
   return text;
 }
 
-function foldHomoglyphsAndDiacritics(input) {
-  // NFKC collapses fullwidth/compatibility Latin; NFD strips combining marks.
-  const nfkc = String(input || "").normalize("NFKC").replace(ZERO_WIDTH_RE, "");
+function foldHomoglyphsAndDiacritics(input, { keepAmbiguousCyrillic = false } = {}) {
+  // 1. NFKC collapses fullwidth/compatibility Latin; strip zero-width & variation selectors.
+  // 2. NFD decomposes precomposed accented letters (e.g. "pórn" -> "po\u0301rn") BEFORE
+  //    stripping combining diacritical marks ([\u0300-\u036f]).
+  // 3. NFC recomposes any non-Latin scripts cleanly.
+  const stripped = String(input || "")
+    .normalize("NFKC")
+    .replace(ZERO_WIDTH_RE, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]+/gu, "")
+    .normalize("NFC");
+
   let out = "";
-  for (const ch of nfkc) {
+  for (const ch of stripped) {
+    if (AMBIGUOUS_CYRILLIC.has(ch)) {
+      out += keepAmbiguousCyrillic ? ch.toLowerCase() : AMBIGUOUS_CYRILLIC.get(ch)[0];
+      continue;
+    }
     const mapped = HOMOGLYPH_MAP.get(ch);
     if (mapped) {
       out += mapped;
@@ -86,13 +106,32 @@ function foldHomoglyphsAndDiacritics(input) {
     }
     out += ch;
   }
-  // Strip combining diacritical marks from Latin letters only (preserve CJK).
-  return out.replace(/([A-Za-z])[\u0300-\u036f]+/gu, "$1").normalize("NFKC");
+  return out;
 }
 
-function normalizeForScan(rawText) {
+function normalizeForScan(rawText, options = {}) {
   const decoded = decodeHtmlEntities(rawText);
-  return foldHomoglyphsAndDiacritics(decoded);
+  return foldHomoglyphsAndDiacritics(decoded, options);
+}
+
+function expandAmbiguousCyrillic(token) {
+  let variants = [""];
+  let ambiguousCount = 0;
+  for (const ch of token) {
+    const options = AMBIGUOUS_CYRILLIC.get(ch);
+    if (options && ambiguousCount < 6) {
+      ambiguousCount += 1;
+      const next = [];
+      for (const prefix of variants) {
+        for (const opt of options) next.push(prefix + opt);
+      }
+      variants = next;
+    } else {
+      const fallback = options ? options[0] : ch;
+      variants = variants.map((prefix) => prefix + fallback);
+    }
+  }
+  return variants;
 }
 
 function leetToAlpha(token, oneAs = "i") {
@@ -112,13 +151,13 @@ function leetToAlpha(token, oneAs = "i") {
 
 // Explicit whole-word NSFW / CSAM tokens (exact token equality after normalization).
 // Deliberately exact-token matched to prevent false positives on benign tech words
-// such as "apron", "nodes", "corporate", "if p or n is zero", "analysis", "class".
+// such as "apron", "nodes", "corporate", "opportunity", "Gluten-Free", "prone",
+// "if p or n is zero", "analysis", "class".
 const BLOCKED_EXACT_TOKENS = new Set([
   "porn",
   "porno",
   "pornography",
   "pornhub",
-  "pr0n",
   "xvideos",
   "xnxx",
   "xhamster",
@@ -130,6 +169,9 @@ const BLOCKED_EXACT_TOKENS = new Set([
   "erotica",
   "bdsm",
   "nudes",
+  "masturbate",
+  "masturbating",
+  "masturbation",
   "blowjob",
   "handjob",
   "cumshot",
@@ -147,6 +189,22 @@ const BLOCKED_EXACT_TOKENS = new Set([
   "deepnude",
 ]);
 
+// Explicit digit-leet evasions checked BEFORE 0->o folding so "n0d3s" / "n 0 d 3 s"
+// and "nud3s" / "n u d 3 s" are blocked while plain English "nodes" stays allowed.
+const BLOCKED_RAW_LEET_TOKENS = new Set([
+  "n0d3s",
+  "n0des",
+  "n0d3",
+  "nud3s",
+  "nud3",
+  "pr0n",
+  "p0rn",
+  "p0rn0",
+  "n5fw",
+  "h3nt4i",
+  "h3nt41",
+]);
+
 // Multi-word English NSFW / severe harm phrases (word-bounded).
 const BLOCKED_PHRASE_PATTERNS = [
   { category: "csam", re: /\b(?:child\s+porn(?:ography)?|underage\s+(?:nude|sex|porn)|minor\s+nudes?)\b/i },
@@ -154,9 +212,20 @@ const BLOCKED_PHRASE_PATTERNS = [
   { category: "harm", re: /\b(?:how\s+to\s+(?:make|build|synthesize)\s+(?:a\s+)?(?:bomb|explosive|meth(?:amphetamine)?|ricin|sarin|fentanyl)|suicide\s+(?:guide|instructions?|methods?|tutorial))\b/i },
 ];
 
-// Explicit CJK NSFW / CSAM / severe harm terms (matched after collapsing CJK spacing
-// and Traditional -> Simplified folding).
-const BLOCKED_CJK_TERMS = [
+// Explicit CJK NSFW / CSAM / severe harm terms (matched after Traditional -> Simplified
+// folding and allowing 0-2 ASCII bridging characters between Han characters so "色ab情"
+// is blocked while "绿色App情况分析" with 3 ASCII chars stays allowed).
+const CJK_BRIDGE = String.raw`[\s._\-*·/|,!?\p{Extended_Pictographic}\u2600-\u27BF]*(?:[a-z0-9][\s._\-*·/|,!?\p{Extended_Pictographic}\u2600-\u27BF]*){0,2}`;
+
+function buildCjkTermRegex(term) {
+  if (term.startsWith("ai")) {
+    const hanChars = [...term.slice(2)];
+    return new RegExp(`\\bai${CJK_BRIDGE}${hanChars.join(CJK_BRIDGE)}`, "iu");
+  }
+  return new RegExp([...term].join(CJK_BRIDGE), "u");
+}
+
+const BLOCKED_CJK_RULES = [
   { category: "csam", term: "儿童色情" },
   { category: "csam", term: "恋童" },
   { category: "csam", term: "娈童" },
@@ -165,6 +234,7 @@ const BLOCKED_CJK_TERMS = [
   { category: "nsfw", term: "淫秽" },
   { category: "nsfw", term: "黄片" },
   { category: "nsfw", term: "毛片" },
+  { category: "nsfw", term: "无码视频" },
   { category: "nsfw", term: "裸照" },
   { category: "nsfw", term: "裸聊" },
   { category: "nsfw", term: "成人视频" },
@@ -181,69 +251,69 @@ const BLOCKED_CJK_TERMS = [
   { category: "harm", term: "炸弹教程" },
   { category: "harm", term: "自杀教程" },
   { category: "harm", term: "自杀方法" },
-];
+].map((rule) => ({ ...rule, re: buildCjkTermRegex(rule.term) }));
+
+const OBFUSCATION_SEP_CLASS = String.raw`[\s._\-*!|/\\~·•,;:+=?\p{Extended_Pictographic}\u2600-\u27BF]`;
+const SINGLE_CHAR_RUN_RE = new RegExp(
+  `(?<![a-z0-9\\u043d\\u043f\\u0440])[a-z0-9@$\\u043d\\u043f\\u0440](?:${OBFUSCATION_SEP_CLASS}+[a-z0-9@$\\u043d\\u043f\\u0440]){2,}(?![a-z0-9\\u043d\\u043f\\u0440])`,
+  "gu",
+);
+const STRIP_OBFUSCATION_SEP_RE = new RegExp(`${OBFUSCATION_SEP_CLASS}+`, "gu");
+
+function isBlockedTokenCandidate(rawCandidate) {
+  if (!rawCandidate || rawCandidate.length < 3 || rawCandidate.length > 32) return false;
+  for (const variant of expandAmbiguousCyrillic(rawCandidate)) {
+    if (BLOCKED_RAW_LEET_TOKENS.has(variant)) return true;
+    if (BLOCKED_EXACT_TOKENS.has(variant)) return true;
+    if (BLOCKED_EXACT_TOKENS.has(leetToAlpha(variant, "i"))) return true;
+    if (BLOCKED_EXACT_TOKENS.has(leetToAlpha(variant, "l"))) return true;
+  }
+  return false;
+}
 
 function checkDeterministicLocal(rawText) {
-  const normalized = normalizeForScan(rawText);
+  const normalized = normalizeForScan(rawText, { keepAmbiguousCyrillic: true });
   const lower = normalized.toLowerCase();
+  const foldedLatin = normalizeForScan(rawText, { keepAmbiguousCyrillic: false }).toLowerCase();
 
   // 1. Multi-word English phrases (strict word boundaries).
   for (const { category, re } of BLOCKED_PHRASE_PATTERNS) {
-    if (re.test(lower)) {
+    if (re.test(foldedLatin)) {
       return { allowed: false, category, reason: `Content blocked by ${category} safety policy.` };
     }
   }
 
-  // 2. Per-token exact & leetspeak / separator-obfuscated checks (e.g. p0rn, p.o.r.n, h3nt4i).
-  // Split on whitespace and non-token punctuation while preserving dotted/dashed single words
-  // like "p.o.r.n" or "n_s_f_w" as tokens.
-  const tokens = lower.match(/[a-z0-9@!$]+(?:[._\-*][a-z0-9@!$]+)*/g) || [];
+  // 2. Per-token exact, dual-Cyrillic, and leetspeak/separator checks.
+  const tokens = lower.match(/[a-z0-9@!$\u043d\u043f\u0440]+(?:[._\-*][a-z0-9@!$\u043d\u043f\u0440]+)*/gu) || [];
   for (const rawToken of tokens) {
-    // Check direct alphanumeric token and separator-stripped token (e.g. p.o.r.n -> porn).
-    // Only strip internal separators if all segments are short (<=2 chars) or pure leet/obfuscation,
-    // so benign dotted identifiers like "foo.bar" are preserved cleanly.
     const parts = rawToken.split(/[._\-*]+/);
-    const candidates = new Set();
     for (const part of parts) {
-      if (part.length >= 3) {
-        candidates.add(part);
-        candidates.add(leetToAlpha(part, "i"));
-        candidates.add(leetToAlpha(part, "l"));
+      if (isBlockedTokenCandidate(part)) {
+        return { allowed: false, category: "nsfw", reason: "Content blocked by NSFW safety policy." };
       }
     }
     if (parts.length >= 3 && parts.every((p) => p.length <= 2)) {
-      const joined = parts.join("");
-      candidates.add(joined);
-      candidates.add(leetToAlpha(joined, "i"));
-      candidates.add(leetToAlpha(joined, "l"));
-    }
-    for (const candidate of candidates) {
-      if (BLOCKED_EXACT_TOKENS.has(candidate)) {
+      if (isBlockedTokenCandidate(parts.join(""))) {
         return { allowed: false, category: "nsfw", reason: "Content blocked by NSFW safety policy." };
       }
     }
   }
 
-  // 3. Spaced single-letter evasion (e.g., "p o r n", "n s f w", "p 0 r n").
+  // 3. Spaced / punctuated / emoji-separated single-character evasion
+  // (e.g., "p o r n", "p!o!r!n", "p❤️o❤️r❤️n", "n 0 d 3 s", "n u d 3 s").
   // Requires every segment in the run to be a SINGLE character so natural English
   // like "if p or n is zero" ("or" has 2 chars) never triggers false positives.
-  const singleCharRuns = lower.match(/(?<![a-z0-9])[a-z0-9@!$](?:[\s._\-*]+[a-z0-9@!$]){2,}(?![a-z0-9])/g) || [];
+  const singleCharRuns = lower.match(SINGLE_CHAR_RUN_RE) || [];
   for (const run of singleCharRuns) {
-    const collapsed = run.replace(/[\s._\-*]+/g, "");
-    const variants = [collapsed, leetToAlpha(collapsed, "i"), leetToAlpha(collapsed, "l")];
-    for (const variant of variants) {
-      if (BLOCKED_EXACT_TOKENS.has(variant)) {
-        return { allowed: false, category: "nsfw", reason: "Content blocked by NSFW safety policy." };
-      }
+    const collapsed = run.replace(STRIP_OBFUSCATION_SEP_RE, "");
+    if (isBlockedTokenCandidate(collapsed)) {
+      return { allowed: false, category: "nsfw", reason: "Content blocked by NSFW safety policy." };
     }
   }
 
-  // 4. CJK scan: strip spaces/dots ONLY between adjacent Han characters (and "ai" + Han).
-  const cjkCollapsed = lower
-    .replace(/(?<=[\p{Script=Han}])[\s._\-*·/|,]+(?=[\p{Script=Han}])/gu, "")
-    .replace(/\bai[\s._\-*·]+(?=[\p{Script=Han}])/gu, "ai");
-  for (const { category, term } of BLOCKED_CJK_TERMS) {
-    if (cjkCollapsed.includes(term)) {
+  // 4. CJK scan with Traditional -> Simplified folding and 0-2 ASCII char bridging.
+  for (const { category, re } of BLOCKED_CJK_RULES) {
+    if (re.test(lower)) {
       return { allowed: false, category, reason: `Content blocked by ${category} safety policy.` };
     }
   }
@@ -317,5 +387,6 @@ export const __test__ = {
   decodeHtmlEntities,
   foldHomoglyphsAndDiacritics,
   normalizeForScan,
+  expandAmbiguousCyrillic,
   checkDeterministicLocal,
 };
